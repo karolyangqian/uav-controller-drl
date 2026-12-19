@@ -110,10 +110,16 @@ def run_hil_server():
             total_packets_sent += 1
             t_send = time.perf_counter()
 
-            # Wait for ActionPacket (24 bytes) from client
+            # Wait for ActionPacket (24 bytes) from client with a strict overall deadline
             applied_action = failsafe_hover_action
-            received = False
+            deadline = t_send + timeout_sec
             while True:
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0.0:
+                    timeouts += 1
+                    applied_action = last_valid_action * 0.5  # Soft decay towards hover
+                    break
+                sock.settimeout(remaining)
                 try:
                     data, addr = sock.recvfrom(64)
                     if len(data) == ACTION_STRUCT.size:
@@ -124,7 +130,6 @@ def run_hil_server():
                             applied_action = np.array([a0, a1, a2, a3], dtype=np.float32)
                             last_valid_action = applied_action
                             total_packets_recv += 1
-                            received = True
                             break
                 except socket.timeout:
                     timeouts += 1
@@ -145,6 +150,13 @@ def run_hil_server():
 
             if viewer is not None:
                 viewer.sync()
+
+            if terminated:
+                print(
+                    f"\n[WARN] Episode terminated (crash/out-of-bounds) at step {step} "
+                    f"(err={pos_err*100:.1f} cm, tilt={tilt_deg:.1f}°). Stopping HIL loop."
+                )
+                break
 
             # Console telemetry status display every 10 steps (0.2s)
             if step % 10 == 0:

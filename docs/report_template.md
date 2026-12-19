@@ -69,18 +69,19 @@ To guarantee full rotational invariance across arbitrary yaw headings, the 16-di
 4. $\boldsymbol{\omega}_{body} \in \mathbb{R}^3$: Body rotational angular rates $[p, q, r]$.
 5. $\mathbf{a}_{t-1} \in \mathbb{R}^4$: Previously applied control command vector, enabling action rate-of-change regularization.
 
-The action space $\mathbf{a}_t \in [-1, 1]^4$ dictates commanded vertical acceleration and angular rates:
-- $a_0$: Commanded thrust, linearly scaled between $[0, 2\text{ mg}]$.
-- $a_1, a_2, a_3$: Commanded body rates $[\omega_x, \omega_y, \omega_z]$, scaled to $[-3.0, 3.0]\text{ rad/s}$.
+The action space $\mathbf{a}_t \in [-1, 1]^4$ dictates commanded collective thrust and angular rates:
+- $a_0$: Commanded thrust, linearly scaled around hover thrust ($mg \approx 7.848\text{ N}$) as $T_z = mg + 6.0\,a_0$, spanning $[1.848, 13.848]\text{ N}$.
+- $a_1, a_2$: Commanded roll and pitch body rates $[\omega_x, \omega_y]$, scaled to $[-3.0, 3.0]\text{ rad/s}$.
+- $a_3$: Commanded yaw body rate $\omega_z$, scaled to $[-1.5, 1.5]\text{ rad/s}$.
 
 ## Anti-Jitter Filtering and Reward Formulation
 Actuator chattering is actively suppressed using a first-order Exponential Moving Average (EMA) low-pass action filter:
 $$\tilde{\mathbf{a}}_t = \alpha \mathbf{a}_t + (1 - \alpha) \tilde{\mathbf{a}}_{t-1}, \quad \alpha = 0.75$$
 
 The multi-objective reward function $r_t$ penalizes tracking deviation while explicitly rewarding smooth control actions:
-$$r_t = r_{\text{pos}} + r_{\text{vel}} + r_{\text{upright}} + r_{\text{alive}} - \lambda_1 \|\mathbf{a}_t - \mathbf{a}_{t-1}\|^2 - \lambda_2 \|\mathbf{a}_t\|^2$$
+$$r_t = r_{\text{pos}} + r_{\text{vel}} + r_{\text{upright}} + r_{\text{ang}} + r_{\text{alive}} - \lambda_1 \|\mathbf{a}_t - \mathbf{a}_{t-1}\|^2 - \lambda_2 \|\mathbf{a}_t\|^2$$
 where:
-$$r_{\text{pos}} = \exp\left(-\frac{\|\mathbf{e}_{pos}\|^2}{2 \sigma_{pos}^2}\right), \quad r_{\text{vel}} = -0.1 \|\mathbf{v}\|, \quad r_{\text{upright}} = 0.3 (\hat{\mathbf{z}}_B \cdot \hat{\mathbf{z}}_W)$$
+$$r_{\text{pos}} = \exp\left(-2.0\|\mathbf{e}_{pos}\|^2\right), \quad r_{\text{vel}} = -0.1 \|\mathbf{v}\|, \quad r_{\text{upright}} = 0.5 \max(0, \hat{\mathbf{z}}_B \cdot \hat{\mathbf{z}}_W), \quad r_{\text{ang}} = -0.05 \|\boldsymbol{\omega}\|, \quad r_{\text{alive}} = 0.5$$
 with smoothness penalty weight $\lambda_1 = 0.05$ and action magnitude regularization $\lambda_2 = 0.01$.
 
 ![Autonomous 3D Spatial Trajectory Flown by the Quadrotor Policy in MuJoCo Arena](figures/trajectory_3d.png){width=70%}
@@ -100,7 +101,7 @@ To assess sim-to-real transferability, the quadrotor was evaluated under severe 
 - Stochastic peak wind gust pulses: up to $2.5\text{ N}$.
 - Body mass variations: $\pm 15\%$ ($0.68\text{ kg} - 0.92\text{ kg}$).
 - Inertia diagonal jitter: $\pm 10\%$.
-- Additive Gaussian sensor noise on velocity ($0.05\text{ m/s}$) and angular rates ($0.02\text{ rad/s}$).
+- Additive zero-mean Gaussian sensor noise ($\sigma = 0.01$) across the 16-dimensional observation vector.
 
 Table 1 and Figure 4 benchmark the baseline policy against the robust domain-randomized policy across 20 randomized evaluation runs.
 
@@ -134,12 +135,12 @@ As detailed in Figure 5:
 # Hardware Deployment and Quantization on AMD Kria KR260
 
 ## Model Export and ONNX Runtime Verification
-The trained Actor network ($16 \to 64 \to 64 \to 4$ Multi-Layer Perceptron with Tanh activations) was extracted from Stable-Baselines3 and serialized into standard Open Neural Network Exchange (ONNX) format (`quadrotor_policy.onnx`).
+The trained Actor network ($16 \to 64 \to 64 \to 4$ Multi-Layer Perceptron with ReLU hidden activations and $[-1, 1]$ output clamping) was extracted from Stable-Baselines3 and serialized into standard Open Neural Network Exchange (ONNX) format (`quadrotor_policy.onnx`).
 
-The exported model binary occupies only **$9.36\text{ KB}$** on disk, allowing it to fit entirely into on-chip Block RAM (BRAM) within the AMD Kria KR260 Zynq UltraScale+ FPGA without requiring external DDR memory accesses. Validation with ONNX Runtime confirmed numerical parity with PyTorch floating-point forward passes within a maximum absolute discrepancy of $< 1.6 \times 10^{-7}$.
+The exported model binary occupies only **$9.36\text{ KB}$** on disk (with weights stored alongside in `quadrotor_policy.onnx.data` under opset 18), allowing it to fit entirely into on-chip Block RAM (BRAM) within the AMD Kria KR260 Zynq UltraScale+ FPGA without requiring external DDR memory accesses. Validation with ONNX Runtime confirmed numerical parity with PyTorch floating-point forward passes within a maximum absolute discrepancy of $< 1.6 \times 10^{-7}$.
 
 ## Fixed-Point (Q8.8) Quantization for FPGA Programmable Logic
-To circumvent floating-point DSP pipeline stalls and maximize throughput in FPGA hardware logic, network weights and activations were converted to signed 16-bit Q8.8 fixed-point integer arithmetic (8 integer bits, 8 fractional bits), aligned with integer-hardware control principles [4]:
+To circumvent floating-point DSP pipeline stalls and maximize throughput in FPGA hardware logic, network weights, biases, and inputs were converted to signed 16-bit Q8.8 fixed-point integer arithmetic (1 sign bit, 7 integer bits, 8 fractional bits), with signed 32-bit (`int32_t`) intermediate MAC accumulators prior to arithmetic right-shifting by 8 to prevent overflow, aligned with integer-hardware control principles [4]:
 
 - **Floating-Point (FP32) Steady-State Error**: $5.27\text{ cm}$.
 - **Q8.8 Fixed-Point Steady-State Error**: $5.25\text{ cm}$.

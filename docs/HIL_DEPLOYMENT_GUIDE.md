@@ -123,6 +123,8 @@ gcc -O3 kria_client.c -o kria_client
 ```
 
 #### Option B: Python ONNX Runtime Client
+> **Note:** Keep both `models/quadrotor_policy.onnx` and its external weights sidecar `models/quadrotor_policy.onnx.data` together when deploying (`scp -r deployment/` handles this automatically).
+
 ```bash
 # Install ONNX Runtime on Kria Ubuntu (one-time setup)
 pip install onnxruntime numpy

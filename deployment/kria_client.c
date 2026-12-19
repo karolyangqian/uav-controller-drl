@@ -170,11 +170,11 @@ int main(int argc, char *argv[]) {
         // Measure microsecond inference latency
         clock_gettime(CLOCK_MONOTONIC, &t0);
 
-        // Convert incoming float observations to Q8.8 fixed-point int16_t
+        // Convert incoming float observations to Q8.8 fixed-point int16_t (rounded, matching quantize_policy.py)
         int16_t q_x[16];
         for (int i = 0; i < 16; i++) {
-            float val = in_pkt.obs[i];
-            int32_t q = (int32_t)(val * (float)Q_SCALE);
+            float scaled = in_pkt.obs[i] * (float)Q_SCALE;
+            int32_t q = (int32_t)(scaled >= 0.0f ? scaled + 0.5f : scaled - 0.5f);
             if (q > 32767) q = 32767;
             if (q < -32768) q = -32768;
             q_x[i] = (int16_t)q;
