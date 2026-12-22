@@ -1,0 +1,41 @@
+/*
+ * Device Tree Overlay for AMD Kria KR260 (Ubuntu 24.04)
+ * Loads uav_drl.bit.bin into PL via fpga_manager and exposes the
+ * quadrotor_hls AXI4-Lite slave registers (0xA0000000, 64 KB) as /dev/uio*.
+ *
+ * Compile on host with:
+ *   ./scripts/package_kria_fw.sh build_vivado/uav_drl.bit
+ *   (runs: dtc -@ -I dts -O dtb -o uav_drl.dtbo uav_drl.dtsi)
+ *
+ * Note: Ensure the base address/range below matches scripts/build_vivado.tcl
+ *       and your kernel boots with uio_pdrv_genirq.of_id=generic-uio (or
+ *       load uio_pdrv_genirq with of_id=generic-uio).
+ */
+/dts-v1/;
+/plugin/;
+
+/ {
+    fragment@0 {
+        target-path = "/fpga-full";
+        __overlay__ {
+            #address-cells = <2>;
+            #size-cells = <2>;
+            firmware-name = "uav_drl.bit.bin";
+        };
+    };
+
+    fragment@1 {
+        target-path = "/axi";
+        __overlay__ {
+            #address-cells = <2>;
+            #size-cells = <2>;
+
+            quadrotor_hls_0: quadrotor_hls@a0000000 {
+                compatible = "generic-uio";
+                status = "okay";
+                reg = <0x0 0xa0000000 0x0 0x10000>;
+                uio-name = "quadrotor_hls";
+            };
+        };
+    };
+};
