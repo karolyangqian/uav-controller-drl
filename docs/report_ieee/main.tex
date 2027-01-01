@@ -1,0 +1,365 @@
+\documentclass[journal]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{framed}
+\usepackage[hidelinks]{hyperref}
+
+% Visual marker for unproved hardware / FPGA narrative placeholders (unbreakable)
+\newenvironment{placeholderbox}[1]{%
+  \par\vspace{2pt}\noindent\begin{minipage}{\columnwidth}\begin{framed}
+  \raggedright\noindent\textbf{[PLACEHOLDER -- #1]}\par\vspace{1pt}\footnotesize
+}{%
+  \end{framed}\end{minipage}\par\vspace{2pt}
+}
+
+% Pseudocode block styled after IEEE / Xie et al. (2010)
+\newenvironment{pseudocode}[1]{%
+  \par\vspace{5pt}\noindent\begin{minipage}{\columnwidth}
+  \noindent\textbf{#1}\par
+  \vspace{1pt}\hrule height 0.6pt\vspace{3pt}
+  \small\itshape\noindent
+}{%
+  \vspace{2pt}\hrule height 0.6pt
+  \end{minipage}\par\vspace{5pt}
+}
+
+\begin{document}
+
+\title{Autonomous 3D Quadrotor Flight Control via Hierarchical Deep Reinforcement Learning and Fixed-Point Hardware-in-the-Loop Deployment}
+
+\author{Karol~Yangqian~Poetracahya$^*$ and Brian~Albar~Hadian$^*$%
+\thanks{$^*$Equal contribution (co-first authors).}%
+\thanks{The authors are with the School of Electrical Engineering and Informatics (STEI), Institut Teknologi Bandung, Bandung, Indonesia (e-mail: 13523093@std.stei.itb.ac.id; 13523048@std.stei.itb.ac.id).}}
+
+\markboth{STEI Institut Teknologi Bandung -- Autonomous UAV Control Technical Report}%
+{Poetracahya and Hadian: Autonomous 3D Quadrotor Flight Control via Hierarchical DRL and Fixed-Point HIL}
+
+\maketitle
+
+\begin{abstract}
+Controlling an unmanned aerial vehicle (UAV) in three-dimensional space becomes difficult when wind gusts, payload shifts, and sensor noise push the airframe away from nominal hover conditions. This paper presents a hierarchical flight controller that pairs a learned outer-loop policy with a classical inner-loop rate controller. The outer loop runs at 50~Hz and outputs collective thrust and desired body angular rates using Proximal Policy Optimization (PPO). The inner loop runs at 500~Hz in MuJoCo and converts those commands into individual motor forces through a rate proportional-integral-derivative (PID) controller and an analytical motor mixer. To suppress high-frequency actuator chattering, the policy output passes through an exponential moving average (EMA) filter and incurs smoothness penalties during training. Adding domain randomization across mass, inertia, wind forces, initial tilt, and observation noise lowers steady-state hover error under continuous disturbances from 35.61~cm to 13.46~cm, a 62.2\% reduction, while raising target-acquisition success from 5.0\% to 85.0\% over 20 evaluation episodes. For embedded execution, the policy is exported to Open Neural Network Exchange (ONNX) format with a combined footprint of 30.36~KB and quantized post-training to signed 16-bit Q8.8 fixed-point arithmetic occupying 11.02~KB. In closed-loop simulation, Q8.8 quantization retains 99.77\% of floating-point tracking accuracy and executes in 1.38~$\mu$s on a host processor. Local loopback hardware-in-the-loop (HIL) tests over UDP achieve a 0.122~ms mean round-trip time and remain stable under 2~ms injected latency and 5\% packet loss. A runtime-writable High-Level Synthesis (HLS) accelerator for the AMD Kria KR260 Field Programmable Gate Array (FPGA) passes bit-exact software verification; full FPGA synthesis, timing closure, and physical on-board HIL benchmarks are reserved in structured placeholders pending hardware execution.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Deep reinforcement learning, domain randomization, fixed-point quantization, hardware-in-the-loop, quadrotor control, Zynq UltraScale+.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\IEEEPARstart{A}{utonomous} quadrotors rely on fast feedback loops to remain stable and track three-dimensional (3D) setpoints. Most flight stacks use cascaded linear controllers, such as proportional-integral-derivative (PID) loops, tuned around a hover equilibrium. These linear designs are computationally light and predictable near hover. However, their tracking accuracy drops when strong wind gusts, payload changes, or cross-coupled rotational torques pull the vehicle into nonlinear regimes.
+
+Deep reinforcement learning (DRL) offers an alternative that learns nonlinear feedback laws directly from interaction with a physics simulator~\cite{hwangbo2017control,koch2019reinforcement}. Prior studies have shown that neural policies can stabilize quadrotors from aggressive initial states~\cite{hwangbo2017control} and match classical PID loops on low-level attitude control~\cite{koch2019reinforcement}. Moving a learned controller toward real hardware nevertheless introduces two practical difficulties. First, direct motor-command policies often generate rapid, oscillatory commands known as actuator chattering, which wastes power and stresses motors. Second, policies trained in a single fixed simulator can lose accuracy when real mass, inertia, wind, or sensor readings differ from simulation, a discrepancy known as the sim-to-real gap~\cite{molchanov2019sim}.
+
+Running neural policies on embedded aerial platforms also imposes tight latency and memory budgets. Recent work has demonstrated integer-only continuous controllers for small hardware targets~\cite{kresse2026learning} as well as Field Programmable Gate Array (FPGA) acceleration for neural UAV thrust control~\cite{azem2024fpga}. Keeping the network compact and arithmetic integer-friendly allows inference to fit inside on-chip memory and finish within microseconds.
+
+This paper examines an end-to-end simulation, training, quantization, and hardware-in-the-loop (HIL) workflow targeting the AMD Kria KR260 Robotics Starter Kit. Rather than replacing the entire flight stack with a single network, we separate control into two time scales. A 50~Hz learned outer loop handles position tracking and disturbance rejection, while a 500~Hz classical inner loop manages rapid angular-rate damping. The main contributions of this work are fourfold:
+\begin{enumerate}
+  \item A six-degree-of-freedom (6-DoF) quadrotor simulation in MuJoCo~\cite{todorov2012mujoco} combining a 500~Hz inner rate PID controller with a 50~Hz learning interface.
+  \item An anti-jitter training pipeline built with Proximal Policy Optimization (PPO)~\cite{schulman2017proximal}, exponential moving average (EMA) action filtering, quadratic smoothness regularization, and domain randomization~\cite{molchanov2019sim}.
+  \item Post-training Q8.8 fixed-point quantization and a zero-heap C client verified in local loopback HIL under nominal conditions, injected latency, and packet loss.
+  \item A runtime-writable High-Level Synthesis (HLS) accelerator architecture for the Kria KR260 programmable logic (PL), verified bit-exactly in software simulation, with structured placeholders reserved for pending FPGA synthesis and physical on-board measurements.
+\end{enumerate}
+
+The rest of this paper is organized as follows. Section~II describes the quadrotor model and inner-loop controller. Section~III presents the reinforcement learning formulation, smoothing filter, and domain randomization setup. Section~IV reports the simulation benchmarks. Section~V details quantization, loopback HIL evaluation, and the Kria KR260 FPGA architecture. Section~VI discusses trade-offs and limitations, and Section~VII concludes the paper.
+
+\section{System Modeling and Inner-Loop Control}
+
+\subsection{Quadrotor Rigid-Body Dynamics}
+The simulated platform is a 0.8~kg quadrotor arranged in an X-configuration. Each arm measures $L = 0.15\text{ m}$ from the hub, placing the four rotors at perpendicular moment-arm offsets of $d = L/\sqrt{2} \approx 0.10607\text{ m}$ along the body $x$- and $y$-axes. The nominal diagonal inertia tensor is $\mathbf{I} = \mathrm{diag}(0.005, 0.005, 0.009)\text{ kg}\cdot\text{m}^2$.
+
+Let $\mathbf{p}$ denote the vehicle position in the inertial world frame, and let $\mathbf{R}$ be the three-by-three rotation matrix mapping vectors from the body frame to the world frame. Using body-frame linear velocity $\mathbf{v}$ and angular velocity $\boldsymbol{\omega} = [p, q, r]^T$, the 6-DoF Newton--Euler equations of motion are
+\begin{align}
+  m\dot{\mathbf{v}} + \boldsymbol{\omega} \times (m\mathbf{v}) &= \mathbf{F}_{\text{total}} + \mathbf{R}^T m\mathbf{g}, \label{eq:trans}\\
+  \mathbf{I}\dot{\boldsymbol{\omega}} + \boldsymbol{\omega} \times (\mathbf{I}\boldsymbol{\omega}) &= \boldsymbol{\tau}_{\text{total}}, \label{eq:rot}
+\end{align}
+where $m$ is total mass, $\mathbf{g} = [0, 0, -9.81]^T\text{ m/s}^2$ is gravitational acceleration, and $\mathbf{F}_{\text{total}}$ and $\boldsymbol{\tau}_{\text{total}}$ represent the net external forces and torques. Physics integration executes in MuJoCo~\cite{todorov2012mujoco} at a fixed 500~Hz timestep of $\Delta t_{\text{sim}} = 0.002\text{ s}$. Fig.~\ref{fig:hover} shows the simulated quadrotor hovering inside the visual target sphere.
+
+\begin{figure}[!t]
+  \centering
+  \includegraphics[width=0.80\columnwidth]{../../media/render_hover_snapshot.png}
+  \caption{Simulated 0.8~kg X-configuration quadrotor stabilized inside the translucent green target sphere in MuJoCo.}
+  \label{fig:hover}
+\end{figure}
+
+\subsection{Hierarchical Rate PID and Inverse Mixer}
+Asking a single neural network to command individual rotor forces requires it to learn slow translational guidance and fast rotational damping simultaneously. Splitting the controller into two loops simplifies this task:
+\begin{itemize}
+  \item \emph{Outer loop:} Running at 50~Hz, or once every 10 physics substeps, the neural policy reads the vehicle state and commands collective vertical thrust $T_z$ together with desired body angular rates $\boldsymbol{\omega}_{\text{cmd}}$.
+  \item \emph{Inner loop:} Running at the full 500~Hz physics rate, a classical rate PID controller tracks $\boldsymbol{\omega}_{\text{cmd}}$ by computing corrective body torques according to
+  \begin{equation}
+    \boldsymbol{\tau} = \mathbf{K}_p \mathbf{e}_\omega + \mathbf{K}_i \int \mathbf{e}_\omega \, dt + \mathbf{K}_d \frac{d\mathbf{e}_\omega}{dt}, \label{eq:pid}
+  \end{equation}
+  where $\mathbf{e}_\omega = \boldsymbol{\omega}_{\text{cmd}} - \boldsymbol{\omega}$. The integral state is bounded between $-1.0$ and $1.0$ to prevent windup. Diagonal gains are set to $[0.15, 0.15, 0.10]$ for proportional, $[0.05, 0.05, 0.02]$ for integral, and $[0.003, 0.003, 0.001]$ for derivative action.
+\end{itemize}
+
+The desired collective thrust $T_z$ and body torque vector $\boldsymbol{\tau} = [\tau_x, \tau_y, \tau_z]^T$ are distributed across the four rotors through the analytical X-4 inverse mixer:
+\begin{align}
+  F_0 &= \tfrac{1}{4}T_z - \tfrac{1}{4d}\tau_x - \tfrac{1}{4d}\tau_y - \tfrac{1}{4k_m}\tau_z, \nonumber\\
+  F_1 &= \tfrac{1}{4}T_z + \tfrac{1}{4d}\tau_x - \tfrac{1}{4d}\tau_y + \tfrac{1}{4k_m}\tau_z, \nonumber\\
+  F_2 &= \tfrac{1}{4}T_z + \tfrac{1}{4d}\tau_x + \tfrac{1}{4d}\tau_y - \tfrac{1}{4k_m}\tau_z, \nonumber\\
+  F_3 &= \tfrac{1}{4}T_z - \tfrac{1}{4d}\tau_x + \tfrac{1}{4d}\tau_y + \tfrac{1}{4k_m}\tau_z, \label{eq:mixer}
+\end{align}
+where $k_m = 0.016\text{ N}\cdot\text{m/N}$ is the rotor yaw moment coefficient. Each rotor thrust is saturated between 0 and $4.5\text{ N}$ to reflect physical actuator limits.
+
+\section{Reinforcement Learning Formulation}
+
+\subsection{Body-Frame Observation and Action Spaces}
+A policy that observes world-frame coordinates must re-learn identical maneuvers across all yaw headings. To enforce yaw invariance, we construct a 16-dimensional observation vector $\mathbf{s}_t$ expressed strictly in the quadrotor body frame. Its five components are:
+\begin{enumerate}
+  \item Body-frame position error $\mathbf{e}_{p,\text{body}} = \mathbf{R}^T(\mathbf{p}_{\text{target}} - \mathbf{p})$, capturing the three-axis offset to the setpoint.
+  \item Body-frame linear velocity $\mathbf{v}_{\text{body}} = \mathbf{R}^T \mathbf{v}_{\text{world}}$.
+  \item The body $z$-axis projected into the world frame, $\mathbf{z}_{\text{body,world}}$, which provides a continuous tilt indicator free of Euler-angle gimbal lock.
+  \item Body angular velocity $\boldsymbol{\omega}_{\text{body}}$ along the roll, pitch, and yaw axes.
+  \item The previous normalized action $\mathbf{a}_{t-1}$, giving the policy direct context for smooth command transitions.
+\end{enumerate}
+
+The policy outputs a four-dimensional normalized action vector $\mathbf{a}_t$ with each entry bounded between $-1$ and $1$. The first channel adjusts collective thrust around nominal hover weight, $mg \approx 7.848\text{ N}$, by up to $6.0\text{ N}$ in either direction, covering $1.848\text{ N}$ to $13.848\text{ N}$. The second and third channels command roll and pitch rates up to $3.0\text{ rad/s}$, while the fourth channel commands yaw rate up to $1.5\text{ rad/s}$.
+
+\subsection{Anti-Jitter Filtering and Reward Shaping}
+To prevent abrupt command swings between consecutive 50~Hz steps, raw policy actions pass through a first-order EMA low-pass filter before reaching the inner rate controller:
+\begin{equation}
+  \tilde{\mathbf{a}}_t = \alpha \mathbf{a}_t + (1 - \alpha)\tilde{\mathbf{a}}_{t-1}, \qquad \alpha = 0.75. \label{eq:ema}
+\end{equation}
+
+At each control step, the reward function balances setpoint accuracy, upright alignment, velocity damping, and command smoothness:
+\begin{align}
+  r_t &= \exp\!\left(-2.0\|\mathbf{e}_p\|^2\right) - 0.1\|\mathbf{v}_{\text{world}}\| + 0.5\max(0, \hat{\mathbf{z}}_B \cdot \hat{\mathbf{z}}_W) \nonumber\\
+      &\quad - 0.05\|\boldsymbol{\omega}_{\text{body}}\| + 0.5 - \lambda_1\|\mathbf{a}_t - \mathbf{a}_{t-1}\|^2 - \lambda_2\|\mathbf{a}_t\|^2, \label{eq:reward}
+\end{align}
+where the smoothness weights are $\lambda_1 = 0.05$ and $\lambda_2 = 0.01$. Episodes last up to 500 control steps, corresponding to 10~s of flight. An episode terminates early with a penalty of $-10.0$ if the quadrotor tilts beyond roughly $75^\circ$, drops below $0.1\text{ m}$ altitude, rises above $4.0\text{ m}$, or drifts more than $5.0\text{ m}$ horizontally from the origin.
+
+\subsection{Policy Architecture and Domain Randomization}
+The outer-loop policy is trained using PPO~\cite{schulman2017proximal} with an actor-critic multilayer perceptron (MLP). The actor comprises 16 inputs, two hidden layers of 64 units each, and four outputs. Hidden layers use rectified linear unit (ReLU) activations exclusively. Selecting ReLU avoids nonlinear lookup tables and simplifies later fixed-point hardware synthesis.
+
+Training executes across eight parallel CPU workers for 1.5~million timesteps using a learning rate of $3 \times 10^{-4}$, a rollout horizon of 2,048 steps, a minibatch size of 256, 10 optimization epochs per update, a discount factor of 0.99, and a generalized advantage estimation factor of 0.95.
+
+To test disturbance resilience, a second robust policy is trained with domain randomization active at every episode reset and control step~\cite{molchanov2019sim}. Three groups of perturbations are injected:
+\begin{itemize}
+  \item \emph{Mass and inertia:} Vehicle mass is varied uniformly by plus or minus 15\%, spanning $0.68$ to $0.92\text{ kg}$, while diagonal inertia scales proportionally with an additional plus or minus 10\% per-axis jitter.
+  \item \emph{Aerodynamic wind:} Each episode draws a steady wind force between $-1.5$ and $1.5\text{ N}$ horizontally and between $-0.4$ and $0.4\text{ N}$ vertically. Zero-mean Gaussian turbulence with standard deviation $0.15\text{ N}$ is added at every step, along with random impulse gusts up to $1.0\text{ N}$ occurring with 5\% probability per step.
+  \item \emph{Attitude and sensor noise:} Initial roll and pitch angles are perturbed by up to $0.25\text{ rad}$, or roughly $15^\circ$, and zero-mean Gaussian noise with standard deviation $0.01$ is added to all 16 observation channels.
+\end{itemize}
+
+\section{Simulation Results}
+
+\subsection{Training Convergence}
+Both nominal and robust policies were trained on an Intel Core Ultra 7 155H processor. The robust run completed 1.5~million timesteps in 9~min 41~s, sustaining more than 2,600 environment steps per second across eight parallel workers. As shown in Fig.~\ref{fig:train}, mean episode length reaches the full 500-step horizon within the first 300,000 timesteps. Cumulative return climbs steadily and stabilizes above 914 despite continuous wind gusts and parameter drift.
+
+\begin{figure}[!t]
+  \centering
+  \includegraphics[width=\columnwidth]{../../figures/robust_training_curve.png}
+  \caption{PPO learning curves under domain randomization showing episode return and episode length over 1.5~million timesteps.}
+  \label{fig:train}
+\end{figure}
+
+\subsection{Disturbance Rejection Benchmark}
+To quantify the benefit of domain randomization, both the nominal baseline policy and the robust policy were evaluated over 20 randomized episodes with active wind disturbances, mass variations, and sensor noise. Table~\ref{tab:disturbance} and Fig.~\ref{fig:bench} summarize the outcomes.
+
+\begin{table}[!t]
+  \centering
+  \caption{Disturbance Rejection Comparison Across 20 Randomized Episodes}
+  \label{tab:disturbance}
+  \begin{tabular}{@{}lcc@{}}
+    \toprule
+    \textbf{Metric} & \textbf{Nominal Policy} & \textbf{Robust Policy} \\
+    \midrule
+    Steady-state hover error (cm) & $35.61 \pm 20.22$ & $\mathbf{13.46 \pm 8.82}$ \\
+    Success rate ($< 15\text{ cm}$) & $5.0\%$ & $\mathbf{85.0\%}$ \\
+    Episode survival rate & $100\%$ & $100\%$ \\
+    Mean tilt angle (deg) & $7.83^\circ$ & $10.29^\circ$ \\
+    Mean cumulative reward & $847.4$ & $\mathbf{914.3}$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[!t]
+  \centering
+  \includegraphics[width=\columnwidth]{../../figures/comparison_benchmark.png}
+  \caption{Head-to-head disturbance benchmark comparing the nominal baseline policy against the domain-randomized robust policy.}
+  \label{fig:bench}
+\end{figure}
+
+Both policies complete all 20 episodes without crashing, reflecting the stabilizing action of the 500~Hz inner rate loop. Under sustained wind, however, the nominal policy drifts to a $35.61\text{ cm}$ mean error and succeeds in only 5.0\% of trials within the $15\text{ cm}$ target radius. The robust policy cuts steady-state error by 62.2\% to $13.46\text{ cm}$ and lifts success to 85.0\%. Its higher average tilt angle of $10.29^\circ$, compared with $7.83^\circ$ for the baseline, indicates an active lean into the wind to cancel lateral drift without requiring a dedicated wind estimator.
+
+\subsection{3D Step Response and Spatial Trajectory}
+Transient dynamics were tested by shifting the 3D setpoint at $t = 2.0\text{ s}$ from $[0.0, 0.0, 1.0]\text{ m}$ to $[1.0, 1.0, 2.0]\text{ m}$, a Euclidean displacement of $1.732\text{ m}$. Fig.~\ref{fig:step} plots the resulting position tracking, attitude tilt, and normalized control actions, while Fig.~\ref{fig:traj} shows a representative 3D trajectory in the arena.
+
+\begin{figure}[!t]
+  \centering
+  \includegraphics[width=\columnwidth]{../../figures/step_response.png}
+  \caption{3D step response from $[0,0,1]\text{ m}$ to $[1,1,2]\text{ m}$ showing world position tracking, tilt angle, and policy actions.}
+  \label{fig:step}
+\end{figure}
+
+\begin{figure}[!t]
+  \centering
+  \includegraphics[width=0.80\columnwidth]{../../figures/trajectory_3d.png}
+  \caption{Autonomous 3D spatial trajectory converging from the start pose into the target tolerance sphere in MuJoCo.}
+  \label{fig:traj}
+\end{figure}
+
+Recorded telemetry shows that the quadrotor covers 90\% of the step distance in $1.73\text{ s}$, settles within a $10\text{ cm}$ error band at $2.15\text{ s}$, and holds a mean error of $5.18\text{ cm}$ across the final 2~s window. Attitude tilt peaks at $15.1^\circ$ during acceleration, and all four action traces remain smooth without high-frequency chattering.
+
+\section{Quantization, HIL Testing, and Kria KR260 FPGA Architecture}
+
+\subsection{ONNX Export and Q8.8 Fixed-Point Quantization}
+The trained actor network was extracted from its training framework and serialized into Open Neural Network Exchange (ONNX) format. The exported graph occupies $9.36\text{ KB}$ alongside a $21.00\text{ KB}$ external weights file, giving a combined floating-point footprint of $30.36\text{ KB}$. Numerical parity checks against PyTorch showed a maximum absolute discrepancy below $1.6 \times 10^{-7}$.
+
+To eliminate floating-point arithmetic on embedded processors and programmable hardware~\cite{kresse2026learning}, all 5,508 network parameters and 16 input features were quantized post-training into signed 16-bit Q8.8 fixed-point integers. With a scaling factor of 256, Q8.8 spans $-128.0$ to $127.996$ at $1/256$ resolution and compresses the full weight set to $11{,}016\text{ B}$, or $10.76\text{ KB}$. Multiply-accumulate (MAC) sums use signed 32-bit accumulators prior to an 8-bit arithmetic right shift to avoid intermediate overflow. Hidden ReLU outputs saturate at $32{,}767$ to guard against 16-bit wraparound during extreme sensor glitches, and final actions clamp to the normalized range from $-1.0$ to $1.0$.
+
+In closed-loop simulation, the Q8.8 policy achieved a $5.25\text{ cm}$ steady-state hover error versus $5.27\text{ cm}$ for 32-bit floating point, retaining 99.77\% tracking accuracy. Compiled with aggressive compiler optimization on the host processor, a single Q8.8 forward pass takes $1.38\,\mu\text{s}$, corresponding to a throughput exceeding 720~kHz.
+
+\subsection{UDP Hardware-in-the-Loop Loopback Benchmark}
+To decouple physics simulation from policy inference, we built a binary UDP communication bridge between the MuJoCo host server and remote inference clients. At each 50~Hz control step, the server transmits a 72-byte state packet carrying a four-byte header identifier, a 32-bit sequence counter, and 16 floating-point observations. The client returns a 24-byte action packet carrying its header identifier, the echoed sequence counter, and four action floats. The embedded C client performs zero dynamic heap allocation inside the control loop. Whenever a packet is delayed or lost, the server engages a decay-to-hover failsafe to keep the vehicle upright.
+
+Table~\ref{tab:hil_loopback} compares the embedded C Q8.8 client against the Python ONNX Runtime client over local host loopback, including a network stress test injecting 2~ms delay and a 5\% random packet drop rate.
+
+\begin{table}[!t]
+  \centering
+  \caption{Local Loopback HIL Benchmark Across Clients and Network Stress (250 Steps)}
+  \label{tab:hil_loopback}
+  \begin{tabular}{@{}lccc@{}}
+    \toprule
+    \textbf{Metric} & \textbf{C Q8.8} & \textbf{Py ONNX} & \textbf{C + Stress$^\dagger$} \\
+    \midrule
+    Episode survival & 100\% & 100\% & 100\% \\
+    Packet delivery & 100.0\% & 100.0\% & 96.8\% \\
+    Mean RTT (ms) & $\mathbf{0.122}$ & $0.365$ & $2.180$ \\
+    RTT jitter (ms) & $0.100$ & $0.124$ & $0.083$ \\
+    Hover error (cm) & $5.26 \pm 0.17$ & $5.33 \pm 0.21$ & $5.27 \pm 0.16$ \\
+    Success ($<15\text{ cm}$) & 100.0\% & 100.0\% & 100.0\% \\
+    Mean tilt (deg) & $3.95^\circ$ & $3.75^\circ$ & $4.05^\circ$ \\
+    \bottomrule
+    \multicolumn{4}{@{}l}{\footnotesize $^\dagger$2~ms injected latency + 5\% packet drop rate (3.20\% realized loss).}
+  \end{tabular}
+\end{table}
+
+Over local loopback, the C Q8.8 client completes each full cycle in a 0.122~ms mean round-trip time (RTT), which uses less than 0.7\% of the 20~ms control period. Under packet loss, the failsafe maintains a $5.27\text{ cm}$ hover error with zero crashes. Because these measurements come from local loopback rather than physical Ethernet, on-board Kria KR260 testing remains pending and is detailed in Section~V-D.
+
+\subsection{Kria KR260 FPGA Accelerator Architecture}
+Motivated by prior FPGA-based neural UAV controllers~\cite{azem2024fpga}, we design a High-Level Synthesis (HLS) accelerator targeting the AMD Kria KR260 Zynq UltraScale+ system-on-chip. Rather than storing weights in fixed read-only memory, the accelerator exposes a runtime-writable AXI4-Lite slave control interface. During startup initialization, the ARM Cortex-A53 Processing System (PS) uploads all 5,508 Q8.8 parameters once into persistent on-chip buffers inside the Programmable Logic (PL). Retrained policies can therefore be deployed at runtime without repeating HLS synthesis or regenerating the Vivado bitstream.
+
+During inference, the first-layer weight buffer is partitioned completely along its input dimension, whereas the deeper weight and hidden-activation buffers are cyclically partitioned across 16 parallel lanes to supply tiled MAC units. The accelerator attaches to the processing system over a 32-bit AXI4-Lite interconnect mapped to a 64~KB address window clocked at 100~MHz. On Linux, a device tree overlay binds the peripheral to the generic Userspace I/O (UIO) kernel driver, enabling the C flight client to map the register aperture directly from userspace and issue start-and-poll handshakes. Table~\ref{tab:hw_spec} summarizes the frozen hardware and UDP protocol parameters, and the pseudocode block below outlines the dual-mode HLS kernel flow.
+
+\begin{table}[!t]
+  \centering
+  \setlength{\tabcolsep}{3pt}
+  \footnotesize
+  \caption{Hardware Accelerator and UDP Protocol Specifications}
+  \label{tab:hw_spec}
+  \begin{tabular}{@{}ll@{}}
+    \toprule
+    \textbf{Parameter} & \textbf{Specification} \\
+    \midrule
+    Target FPGA part & Zynq UltraScale+ xck26-sfvc784-2LV-c \\
+    PS--PL bus interface & 32-bit AXI4-Lite, 64~KB window at 0xA0000000 \\
+    Default PL clock & 100~MHz (optional 200~MHz) \\
+    Weight storage & 5,508 Q8.8 parameters (11,016~B), on-chip BRAM \\
+    Compute parallelism & Cyclic partitioning factor 16, tiled MAC loops \\
+    Linux userspace driver & Generic UIO, memory-mapped registers \\
+    UDP state / action size & 72~B (port 5005) / 24~B (port 5006), little-endian \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{pseudocode}{Runtime-Writable Q8.8 HLS Policy Kernel}
+Input: obs[16], weights[5508], load\_weights flag \\
+Output: action[4] \\
+If load\_weights is asserted: \\
+\hspace*{1em} Stream weights[0..5507] into on-chip buffers W1..B3; \\
+\hspace*{1em} Return; \\
+Read obs[0..15] into partitioned local input registers; \\
+For each hidden neuron i in Layer 1 (0 to 63): \\
+\hspace*{1em} Accumulate 16 unrolled Q8.8 products in 32-bit acc; \\
+\hspace*{1em} h1[i] = SaturatingReLU((acc $\gg$ 8) + B1[i]); \\
+For each hidden neuron i in Layer 2 (0 to 63): \\
+\hspace*{1em} Accumulate 64 products in 4 tiles of 16 MACs; \\
+\hspace*{1em} h2[i] = SaturatingReLU((acc $\gg$ 8) + B2[i]); \\
+For each output channel i in Layer 3 (0 to 3): \\
+\hspace*{1em} Accumulate 64 products in 4 tiles of 16 MACs; \\
+\hspace*{1em} action[i] = Clamp((acc $\gg$ 8) + B3[i], $-256$, $+256$);
+\end{pseudocode}
+
+Bit-exact software verification of the HLS C++ kernel against the reference fixed-point implementation produced zero mismatches across nominal hover, boundary states, extreme out-of-distribution clamping, zero-to-trained runtime weight reloading, and 1,000 randomized flight-range vectors.
+
+\subsection{Pending FPGA Synthesis and On-Board KR260 Experiments}
+Because Vitis HLS synthesis, Vivado place-and-route, and physical AMD Kria KR260 board bring-up have not yet been executed, hardware utilization, timing closure, and on-board PS-vs-PL HIL benchmarks are reserved below as structured placeholders. Figs.~\ref{fig:arch_placeholder} and~\ref{fig:platform_placeholder} embed two temporary visual-style reference figures cropped from a published FPGA paper to illustrate the target monochrome block diagram and benchtop test-platform photography; both will be replaced with our own Vivado and KR260 figures once hardware runs complete.
+
+\begin{figure}[!t]
+  \centering
+  \fbox{\includegraphics[width=0.54\columnwidth]{placeholders/example_arch_diagram.png}}
+  \caption{[EXAMPLE PLACEHOLDER -- Style reference from Xie \emph{et al.} (2010), Fig.~2.] Replace with our monochrome Vivado PS-to-PL AXI4-Lite block diagram and tiled Q8.8 HLS accelerator datapath.}
+  \label{fig:arch_placeholder}
+\end{figure}
+
+\begin{figure}[!t]
+  \centering
+  \fbox{\includegraphics[width=0.52\columnwidth]{placeholders/example_hw_platform.png}}
+  \caption{[EXAMPLE PLACEHOLDER -- Style reference from Xie \emph{et al.} (2010), Fig.~6.] Replace with a benchtop photograph of the physical AMD Kria KR260 connected over PS Ethernet to the host MuJoCo laptop.}
+  \label{fig:platform_placeholder}
+\end{figure}
+
+\begin{table}[!t]
+  \centering
+  \footnotesize
+  \caption{[PLACEHOLDER] Vitis HLS and Vivado Post-Implementation Utilization and Timing on AMD Kria KR260}
+  \label{tab:fpga_util}
+  \begin{tabular}{@{}lcc@{}}
+    \toprule
+    \textbf{Resource / Timing Metric} & \textbf{Used / Measured} & \textbf{Available / Target} \\
+    \midrule
+    LUTs & \emph{[TBD]} & 117,120 \\
+    Flip-Flops & \emph{[TBD]} & 234,240 \\
+    BRAM (36K tiles) & \emph{[TBD]} & 144 \\
+    DSP48E2 slices & \emph{[TBD]} & 1,248 \\
+    Achieved PL clock / WNS & \emph{[TBD MHz / ns]} & $100\text{ MHz}$ / $\ge 0\text{ ns}$ \\
+    HLS latency (weight load) & \emph{[TBD cycles / $\mu$s]} & Startup only \\
+    HLS latency (inference) & \emph{[TBD cycles / $\mu$s]} & $\approx 3$--$4\,\mu\text{s}$ est. \\
+    C/RTL co-simulation & \emph{[PASS / PENDING]} & 0 mismatches \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[!t]
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \caption{[PLACEHOLDER] Physical On-Board AMD Kria KR260 Three-Way HIL Comparison Over Ethernet}
+  \label{tab:kria_hil}
+  \begin{tabular}{@{}lccc@{}}
+    \toprule
+    \textbf{Metric} & \textbf{Py ONNX (PS)} & \textbf{C Q8.8 (PS)} & \textbf{HLS PL} \\
+    \midrule
+    Kernel compute ($\mu$s) & \emph{[TBD]} & \emph{[TBD]} & \emph{[TBD]} \\
+    AXI4-Lite I/O ($\mu$s) & N/A & N/A & \emph{[TBD]} \\
+    Mean UDP RTT (ms) & \emph{[TBD]} & \emph{[TBD]} & \emph{[TBD]} \\
+    RTT jitter (ms) & \emph{[TBD]} & \emph{[TBD]} & \emph{[TBD]} \\
+    Hover error (cm) & \emph{[TBD]} & \emph{[TBD]} & \emph{[TBD]} \\
+    Survival rate & \emph{[TBD]} & \emph{[TBD]} & \emph{[TBD]} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{placeholderbox}{Physical Kria KR260 Bring-Up and HIL Narrative}
+  Once HLS synthesis, Vivado bitstream generation, firmware packaging, and on-board PL loading are completed on the physical Kria KR260 connected over PS Ethernet, replace this placeholder with observed FPGA manager state, UIO device registration, measured weight-upload time, and quantitative analysis of Tables~\ref{tab:fpga_util} and~\ref{tab:kria_hil}.
+\end{placeholderbox}
+
+\section{Discussion and Limitations}
+Three practical findings stand out from the verified simulation and loopback benchmarks. First, decoupling fast angular-rate stabilization from outer-loop position guidance keeps learning stable and prevents crashes even before domain randomization is introduced. Second, pairing EMA action smoothing with quadratic rate-of-change penalties yields clean control transitions during large 3D steps without sacrificing responsiveness, reaching 90\% of a $1.732\text{ m}$ displacement in $1.73\text{ s}$. Third, post-training Q8.8 quantization loses only $0.02\text{ cm}$ of nominal hover precision relative to floating point, confirming that 16-bit fixed-point arithmetic suffices for this compact network without quantization-aware retraining.
+
+Several limitations remain open. All flight trajectories in this study come from rigid-body MuJoCo simulation rather than physical flight. Effects such as motor electronic-speed-controller lag, battery voltage sag, propeller wash, and onboard state-estimation drift are not yet modeled. Furthermore, FPGA synthesis and physical Kria KR260 HIL execution remain pending. A key engineering question once hardware measurements arrive is whether Linux userspace AXI4-Lite register transfer overhead outweighs the microsecond-scale compute time of a 5,508-parameter network running directly on the ARM Cortex-A53 cores.
+
+\begin{placeholderbox}{Observed PS-vs-PL Trade-Off Discussion}
+  After populating Table~\ref{tab:kria_hil}, add a concise analysis comparing ARM Cortex-A53 PS execution against AXI4-Lite PL offload, identifying whether register-mapped I/O overhead dominates single-step latency for this compact network and at what network depth or batch size PL acceleration provides a net speedup.
+\end{placeholderbox}
+
+\section{Conclusion}
+This paper presented a hierarchical 3D quadrotor controller pairing a 50~Hz PPO outer-loop policy with a 500~Hz rate PID inner loop in MuJoCo. Combining EMA filtering with smoothness regularization produced clean step tracking with a $1.73\text{ s}$ rise time, a $5.18\text{ cm}$ steady-state error, and a $15.1^\circ$ peak tilt. Domain randomization cut hover error under continuous wind and parameter drift by 62.2\%, from $35.61\text{ cm}$ to $13.46\text{ cm}$, while lifting target-acquisition success from 5.0\% to 85.0\%. Post-training Q8.8 quantization compressed policy weights to $11.02\text{ KB}$, preserved 99.77\% tracking accuracy, executed in $1.38\,\mu\text{s}$ on the host processor, and sustained a 0.122~ms mean loopback UDP RTT with 100\% survival under injected latency and packet loss. A runtime-writable HLS accelerator targeting the AMD Kria KR260 passed bit-exact software verification with zero mismatches; completing Vivado synthesis and physical on-board PS-vs-PL HIL benchmarks constitutes the immediate next step.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
