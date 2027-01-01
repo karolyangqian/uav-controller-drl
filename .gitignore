@@ -46,3 +46,6 @@ tb_logs/
 # Compiled C binaries
 deployment/kria_client
 deployment/test_forward
+
+# Temporary files
+temp/
